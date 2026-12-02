@@ -1,13 +1,14 @@
 import json
 import os
+import re
 import threading
 from dataclasses import fields, is_dataclass
 from urllib.parse import urlsplit
-from uuid import UUID
 
 import cimgraph.data_profile.cimhub_2023 as cim
 import cimgraph.utils as cim_utils
 from cimgraph.databases.blazegraph.blazegraph import BlazegraphConnection
+from cimgraph.databases.fileparsers.json_ld_parser import JSONLDFile
 from cimgraph.databases.fileparsers.xml_parser import XMLFile
 from cimgraph.models.feeder_model import FeederModel
 from SPARQLWrapper import JSON as SPARQL_JSON
@@ -45,6 +46,16 @@ _env_default("CIMG_PASSWORD", "4Test")
 _env_default("CIMG_NAMESPACE", "http://iec.ch/TC57/CIM100#")
 _env_default("CIMG_IEC61970_301", "8")
 _env_default("CIMG_USE_UNITS", "False")
+# Restored before each Blazegraph / single-file load; part-file models switch to their own profile.
+_LEGACY_ENV = {k: os.environ[k] for k in ("CIMG_CIM_PROFILE", "CIMG_USE_UNITS")}
+_PROFILE_RE = re.compile(r"CIM-Profiles/([\w.-]+)/")
+
+
+def _declared_profile(path: str) -> str | None:
+    """Profile a Grid Kitchen part file names in its header (XML conformsTo / JSON-LD @context)."""
+    with open(path, "r", encoding="utf-8", errors="ignore") as f:
+        match = _PROFILE_RE.search(f.read(4096))
+    return match.group(1) if match else None
 
 SPARQL_QUERY_TIMEOUT = int(os.environ.get("GLIMPSE_SPARQL_TIMEOUT", "120"))
 SPARQL_MAX_CONCURRENT = int(os.environ.get("GLIMPSE_SPARQL_MAX_CONCURRENT", "4"))
@@ -71,15 +82,8 @@ class SafeBlazegraphConnection(BlazegraphConnection):
         return self._run_query(update_message)
 
 
-UNDERGROUND_INFO = tuple(
-    c
-    for c in (
-        getattr(cim, "ConcentricNeutralCableInfo", None),
-        getattr(cim, "TapeShieldCableInfo", None),
-        getattr(cim, "CableInfo", None),
-    )
-    if c is not None
-)
+# By class name so the check works for whichever profile a model was loaded with
+UNDERGROUND_INFO = {"ConcentricNeutralCableInfo", "TapeShieldCableInfo", "CableInfo"}
 
 SWITCH_TYPES = [
     cim.Breaker,
@@ -141,6 +145,12 @@ class CIMHelper:
         # feeder_id -> { normalized id: CIM object }; see _build_mrid_index.
         self._mrid_indexes: dict[str, dict] = {}
 
+    def _instances(self, feeder_id: str, class_name: str):
+        """Objects of a CIM class by name, in whichever profile the feeder was loaded with."""
+        feeder = self.FEEDERS[feeder_id]
+        cim_class = getattr(feeder.cim, class_name, None)
+        return feeder.graph.get(cim_class, {}).values() if cim_class else ()
+
     def classify_line(self, line: object) -> str:
         # Gather WireInfo objects from every phase of this segment
         infos = []
@@ -157,9 +167,9 @@ class CIMHelper:
         if not infos:
             return "overhead_line"  # or "unknown" — pick a default
 
-        if any(isinstance(i, UNDERGROUND_INFO) for i in infos):
+        if any(type(i).__name__ in UNDERGROUND_INFO for i in infos):
             return "underground_line"
-        if any(isinstance(i, cim.OverheadWireInfo) for i in infos):
+        if any(type(i).__name__ == "OverheadWireInfo" for i in infos):
             return "overhead_line"
         return "line"
 
@@ -187,7 +197,22 @@ class CIMHelper:
                 )
                 gjs[id] = {"objects": objects}
         elif filepaths is not None:
-            for path in filepaths:
+            # Part files (Grid Kitchen XML / JSON-LD) together make one feeder model;
+            # any other file is a whole model on its own, as before.
+            profiles = {path: _declared_profile(path) for path in filepaths}
+            parts = [p for p in filepaths if profiles[p] or p.lower().endswith(".jsonld")]
+            if parts:
+                if len({os.path.splitext(p)[1].lower() for p in parts}) > 1:
+                    raise ValueError(
+                        "Upload one format of a feeder's part files: all .xml or all .jsonld."
+                    )
+                profile = next((profiles[p] for p in parts if profiles[p]), "cim18v17")
+                objects, details, feeder_id = self._parse_model(
+                    part_paths=parts, profile=profile
+                )
+                gjs[feeder_id] = {"objects": objects}
+                object_details[feeder_id] = details
+            for path in (p for p in filepaths if p not in parts):
                 filename = os.path.basename(path)
                 objects, object_details[filename] = self._parse_model(
                     filepath=path, topology_json=topology_outputs.get(filename)
@@ -202,15 +227,33 @@ class CIMHelper:
         filepath: str | None = None,
         topology_json: dict | None = None,
         progress_cb=None,
+        part_paths: list[str] | None = None,
+        profile: str | None = None,
     ):
         """
         Converts CIM XML to GLIMPSE JSON Structure for GLIMPSE visualization.
 
-        Returns (objects, object_details) — see _build_object_details.
+        Returns (objects, object_details) — see _build_object_details. With
+        part_paths, also returns the feeder id the parts were loaded under.
         """
         feeder_id: str | None = None
+        # Connections read CIMG_* at construction; loads are serialised by cim_load_lock.
+        if part_paths:
+            # cim18 profiles fail to load with units off (cimgraph set_default_bases)
+            os.environ.update({"CIMG_CIM_PROFILE": profile, "CIMG_USE_UNITS": "true"})
+        else:
+            os.environ.update(_LEGACY_ENV)
 
-        if model_id is not None:
+        if part_paths:
+            parser = JSONLDFile if part_paths[0].lower().endswith(".jsonld") else XMLFile
+            connection = parser(part_paths)
+            model = FeederModel(container=connection.cim.Feeder(), connection=connection)
+            feeder_id = next(
+                (f.name for f in model.graph.get(connection.cim.Feeder, {}).values() if f.name),
+                os.path.splitext(os.path.basename(part_paths[0]))[0],
+            )
+            self.FEEDERS[feeder_id] = model
+        elif model_id is not None:
             load_stages = [
                 ("connectivity nodes", [cim.ConnectivityNode, cim.Terminal]),
                 ("lines", [cim.ACLineSegment, cim.ACLineSegmentPhase]),
@@ -283,12 +326,14 @@ class CIMHelper:
             area_map = self._build_topology_area_map(topology_json, feeder_id)
         else:
             area_map = self._build_distribution_area_map(feeder_id)
+            if not area_map and any(self._instances(feeder_id, "ConnectedArea")):
+                area_map = self._build_connected_area_map(feeder_id)
 
         # Kept for the lifetime of the load so /api/gridappsd/agents can rebuild
         # the area hierarchy without re-querying Blazegraph.
         self.area_maps[feeder_id] = area_map
 
-        for node in self.FEEDERS[feeder_id].graph.get(cim.ConnectivityNode, {}).values():
+        for node in self._instances(feeder_id, "ConnectivityNode"):
             new_node = {
                 "objectType": "connectivity_node",
                 "elementType": "node",
@@ -347,7 +392,7 @@ class CIMHelper:
             self._add_attributes(node, new_node)
             objects.append(new_node)
 
-        for line in self.FEEDERS[feeder_id].graph.get(cim.ACLineSegment, {}).values():
+        for line in self._instances(feeder_id, "ACLineSegment"):
             terminals = line.Terminals
             if (
                 len(terminals) < 2
@@ -373,7 +418,7 @@ class CIMHelper:
             self._add_attributes(line, new_edge)
             objects.append(new_edge)
 
-        for p_transformer in self.FEEDERS[feeder_id].graph.get(cim.PowerTransformer, {}).values():
+        for p_transformer in self._instances(feeder_id, "PowerTransformer"):
             is_regulator = False
             new_edge = {
                 "objectType": "transformer",
@@ -410,26 +455,54 @@ class CIMHelper:
             if not is_regulator:
 
                 for transformer_tank in p_transformer.TransformerTanks:
-                    for tank_end in transformer_tank.TransformerTankEnds:
-                        ratio_tap_changer_phase = tank_end.orderedPhases
-                        if ratio_tap_changer_phase in [
-                            cim.OrderedPhaseCodeKind.AN,
-                            cim.OrderedPhaseCodeKind.BN,
-                            cim.OrderedPhaseCodeKind.CN,
-                        ]:
+                    for tank_end in getattr(transformer_tank, "TransformerTankEnds", None) or []:
+                        phase = getattr(getattr(tank_end, "orderedPhases", None), "value", None)
+                        if phase in ("AN", "BN", "CN"):
                             if tank_end.RatioTapChanger is not None:
                                 is_regulator = True
                                 new_edge["attributes"]["class_type"] = "regulator"
-                                new_edge["attributes"][ratio_tap_changer_phase.value] = {
+                                new_edge["attributes"][phase] = {
                                     "step": tank_end.RatioTapChanger.step,
                                     "tap": tank_end.RatioTapChanger.mRID,
                                 }
 
+            if is_regulator:
+                new_edge["objectType"] = "regulator"
             new_edge["attributes"].update(self._area_attrs(area_map.get(p_transformer.mRID)))
             objects.append(new_edge)
 
+        # cim18 profiles model each regulator phase as its own VoltageRegulator; draw the
+        # phases between the same two buses as one regulator edge.
+        regulator_banks: dict = {}
+        for regulator in self._instances(feeder_id, "VoltageRegulator"):
+            buses = {t.sequenceNumber: t.ConnectivityNode for t in regulator.Terminals}
+            if buses.get(1) is None or buses.get(2) is None:
+                continue
+            bank = regulator_banks.setdefault((buses[1].mRID, buses[2].mRID), {
+                "objectType": "regulator",
+                "elementType": "edge",
+                "attributes": {
+                    "id": regulator.mRID,
+                    "from": buses[1].mRID,
+                    "to": buses[2].mRID,
+                    "class_type": "regulator",
+                    "feeder_id": feeder_id,
+                    "mRID": regulator.mRID,
+                    "name": regulator.name or "",
+                    **self._area_attrs(area_map.get(regulator.mRID)),
+                },
+            })
+            for end in regulator.AutoTransformerEnd or []:
+                phase = getattr(end.phase, "value", None)
+                if phase and end.RatioTapChanger is not None:
+                    bank["attributes"][phase] = {
+                        "step": end.RatioTapChanger.step,
+                        "tap": end.RatioTapChanger.mRID,
+                    }
+        objects.extend(regulator_banks.values())
+
         for cim_type in SWITCH_TYPES:
-            for switch_obj in self.FEEDERS[feeder_id].graph.get(cim_type, {}).values():
+            for switch_obj in self._instances(feeder_id, cim_type.__name__):
                 switch_terminals = switch_obj.Terminals
                 if (
                     len(switch_terminals) < 2
@@ -470,7 +543,7 @@ class CIMHelper:
                 self._add_attributes(switch_obj, new_edge)
                 objects.append(new_edge)
 
-        for battery in self.FEEDERS[feeder_id].graph.get(cim.BatteryUnit, {}).values():
+        for battery in self._instances(feeder_id, "BatteryUnit"):
             new_battery = {
                 "objectType": "battery",
                 "elementType": "node",
@@ -522,7 +595,8 @@ class CIMHelper:
             if obj.get("attributes", {}).get("id")
         }
 
-        return objects, self._build_object_details(feeder_id, objects)
+        details = self._build_object_details(feeder_id, objects)
+        return (objects, details, feeder_id) if part_paths else (objects, details)
 
     def _build_object_details(self, feeder_id: str, objects: list) -> dict:
         if self.FEEDERS.get(feeder_id) is None:
@@ -543,6 +617,9 @@ class CIMHelper:
     def _area_attrs(self, record: dict | None) -> dict:
         if not record:
             return {}
+
+        if "dist_areas" in record:  # already the full ancestry (_build_connected_area_map)
+            return dict(record)
 
         attrs = dict(record)
         dist_areas = []
@@ -566,10 +643,9 @@ class CIMHelper:
         return str(mrid).split("-")[-1]
 
     def _build_distribution_area_map(self, feeder_id: str) -> dict:
-        graph = self.FEEDERS[feeder_id].graph
         area_by_mrid: dict = {}
 
-        for feeder_area in graph.get(cim.FeederArea, {}).values():
+        for feeder_area in self._instances(feeder_id, "FeederArea"):
             feeder_ctx = {
                 "feeder_area_id": feeder_area.mRID,
                 "feeder_area_name": feeder_area.name or self._uuid_tail(feeder_area.mRID),
@@ -593,6 +669,55 @@ class CIMHelper:
                     }
                     self._tag_cim_area_members(secondary_area, secondary_ctx, area_by_mrid)
 
+        return area_by_mrid
+
+    def _build_connected_area_map(self, feeder_id: str) -> dict:
+        """CIM18 models: each bus and device's ConnectedArea ancestry, read from the
+        container it sits in. A Feeder stands in for its feeder area (which has no
+        members), nested in the area holding its head bus; a Substation's buses go in
+        the area of the feeders it energizes."""
+        chains: dict = {}
+
+        def chain(container) -> list:
+            if container is None:
+                return []
+            key = id(container)
+            if key in chains:
+                return chains[key]
+            chains[key] = []  # stops a containment cycle
+            class_name = type(container).__name__
+            if class_name == "Substation":
+                feeders = getattr(container, "NormalEnergizedFeeder", None) or []
+                chains[key] = chain(feeders[0])[:-1] if feeders else []
+                return chains[key]
+            if class_name == "ConnectedArea":
+                parent = chain(container.ContainedWithin)
+                kind = getattr(container.kind, "value", "") or "connectedArea"
+                area_type = re.sub(r"(?=[A-Z])", " ", kind).title()  # "Substation Service Area"
+            elif class_name == "Feeder":
+                heads = container.NormalHeadTerminal
+                heads = heads if isinstance(heads, list) else [heads]
+                head_bus = next((t.ConnectivityNode for t in heads if t and t.ConnectivityNode), None)
+                parent = chain(head_bus.ConnectivityNodeContainer) if head_bus else []
+                area_type = "Feeder"
+            else:
+                return []
+            chains[key] = parent + [{
+                "dist_area_type": area_type,
+                "dist_area_id": container.mRID,
+                "dist_area_name": container.name or container.mRID,
+            }]
+            return chains[key]
+
+        area_by_mrid: dict = {}
+        for instances in self.FEEDERS[feeder_id].graph.values():
+            for obj in instances.values():
+                container = getattr(obj, "ConnectivityNodeContainer", None) or getattr(
+                    obj, "EquipmentContainer", None
+                )
+                areas = chain(container)
+                if areas:
+                    area_by_mrid[obj.mRID] = {"dist_areas": areas}
         return area_by_mrid
 
     def _tag_cim_area_members(self, area, context: dict, area_by_mrid: dict) -> None:
@@ -754,8 +879,8 @@ class CIMHelper:
             area_by_mrid.setdefault(mrid, {}).update(context)
 
     def _build_measurement_map(self, feeder_id: str) -> None:
-        for measurement_type in (cim.Analog, cim.Discrete):
-            for measurement in self.FEEDERS[feeder_id].graph.get(measurement_type, {}).values():
+        for measurement_type in ("Analog", "Discrete"):
+            for measurement in self._instances(feeder_id, measurement_type):
                 if not measurement.mRID:
                     continue
 
@@ -857,12 +982,12 @@ class CIMHelper:
             location = equipment.Location
             if location is None:
                 name = f"${equipment.name}_location"
-                location = cim.Location(name=name)
+                location = network.cim.Location(name=name)
                 equipment.Location = location
                 location.PowerSystemResources.append(equipment)
                 network.add_to_graph(location)
 
-            point = cim.PositionPoint()
+            point = network.cim.PositionPoint()
             point.sequenceNumber = terminal.sequenceNumber
             point.xPosition = xPosition
             point.yPosition = yPosition
@@ -874,9 +999,10 @@ class CIMHelper:
         self, feeder_id: str, new_coords_obj: list, output_path: str
     ) -> None:
         for obj in new_coords_obj:
-            c_node = self.FEEDERS[feeder_id].graph[cim.ConnectivityNode][
-                UUID(obj["mRID"].upper())
-            ]
+            # cim18 mRIDs aren't UUIDs, so look up through the id index
+            c_node = self.resolve_object(feeder_id, obj["mRID"])
+            if c_node is None:
+                raise KeyError(f"Connectivity node {obj['mRID']} not found")
             self.new_bus_location(
                 network=self.FEEDERS[feeder_id],
                 node=c_node,
