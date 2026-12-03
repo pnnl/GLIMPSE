@@ -11,7 +11,7 @@ import { replaceModel } from "./modals/load-model";
 const { Dragger } = Upload;
 
 const MIXED_FILES_MESSAGE =
-    "Upload .glm or .xml files with an optional <filename>.theme.json theme file, or " +
+    "Upload .glm or CIM (.xml / .jsonld) files with an optional <filename>.theme.json theme file, or " +
     "upload only .json data files with an optional theme file. Formats can't be mixed " +
     "in one upload.";
 
@@ -23,17 +23,15 @@ const isThemeFile = (path) => {
 };
 const isGlmFile = (path) => path.split(".").pop() === "glm";
 const isJsonFile = (path) => path.split(".").pop() === "json";
-const isXmlFile = (path) => {
-    const fileExtension = path.split(".").pop();
-    return fileExtension === "xml" || fileExtension === "XML";
-};
+// CIM: one whole-model .xml, or every part file of a feeder as .xml or .jsonld
+const isCimFile = (path) => ["xml", "jsonld"].includes(path.split(".").pop().toLowerCase());
 
 const categorizeFiles = (paths) => {
     const categorized = { theme: [], glm: [], json: [], xml: [], other: [] };
     paths.forEach((path) => {
         if (isThemeFile(path)) categorized.theme.push(path);
         else if (isGlmFile(path)) categorized.glm.push(path);
-        else if (isXmlFile(path)) categorized.xml.push(path);
+        else if (isCimFile(path)) categorized.xml.push(path);
         else if (isJsonFile(path)) categorized.json.push(path);
         else categorized.other.push(path);
     });
@@ -56,20 +54,20 @@ const resolveEndpoint = (paths) => {
     if (dataFiles.length === 0) {
         return {
             error: hasTheme
-                ? "A theme file on its own has nothing to style — add the .glm, .xml, or .json model file it belongs to."
+                ? "A theme file on its own has nothing to style — add the .glm, .xml, .jsonld, or .json model file it belongs to."
                 : "No model files were selected.",
         };
     }
 
     if (categorized.other.length > 0) {
         const names = categorized.other.join(", ");
-        return { error: `Unsupported file type: ${names}. GLIMPSE reads .glm, .xml, and .json models.` };
+        return { error: `Unsupported file type: ${names}. GLIMPSE reads .glm, .xml, .jsonld, and .json models.` };
     }
 
     if (dataFiles.every(isGlmFile) || (hasGlm && (hasTheme || (!hasXml && !hasJson)))) {
         return { endpoint: "api/upload/glm" };
     }
-    if (dataFiles.every(isXmlFile) || (hasXml && (hasTheme || (!hasGlm && !hasJson)))) {
+    if (dataFiles.every(isCimFile) || (hasXml && (hasTheme || (!hasGlm && !hasJson)))) {
         return { endpoint: "api/upload/cim" };
     }
     if (dataFiles.every(isJsonFile) && !hasGlm && !hasXml) {
@@ -208,7 +206,7 @@ const FileUpload = ({ closeModal }) => {
                 <p className="ant-upload-text">File Upload</p>
                 <p className="ant-upload-hint">Drag and drop files here or click to browse</p>
                 <p className="ant-upload-hint" style={{ fontSize: 12, opacity: 0.7 }}>
-                    Accepts .glm, .xml (CIM), or .json — plus an optional &lt;filename&gt;.theme.json
+                    Accepts .glm, CIM .xml / .jsonld (all part files of a feeder), or .json — plus an optional &lt;filename&gt;.theme.json
                 </p>
                 {uploading && (
                     <div style={{ padding: "0 24px", marginTop: 8 }}>

@@ -5,7 +5,7 @@ description = "Back end server for GLIMPSE for GLM, CIM, JSON parsing and other 
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
-    "cim-graph",
+    "cim-graph>=0.6.1",
     "SPARQLWrapper",
     "flask>=3.1.2",
     "flask-cors>=6.0.2",

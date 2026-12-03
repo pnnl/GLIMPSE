@@ -6,7 +6,7 @@ gevent-websocket
 requests
 wheel
 setuptools
-cim-graph
+cim-graph>=0.6.1
 SPARQLWrapper
 gridappsd-python
 jsonschema

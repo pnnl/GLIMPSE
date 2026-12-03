@@ -483,7 +483,8 @@ def cim_to_glimpse():
             # which would otherwise load a blank canvas with no explanation.
             return {
                 "error": "No CIM objects could be read from the uploaded file(s). "
-                "Check that they are valid CIM XML models."
+                "Check that they are valid CIM XML or JSON-LD models, and for a model "
+                "split into parts, upload every part file of the feeder."
             }, 400
 
         # Drawn objects ship their attributes and associations up front; objects

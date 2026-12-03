@@ -17,7 +17,7 @@ DEVICE_LABELS = {
 
 CLASS_TYPE_LABELS = {"regulator": "LTC"}
 # class_type is the CIM class the object was parsed from, except for regulators:
-# cimhelper stamps those transformer edges "regulator", so the CIM class they are
+# cimhelper stamps those edges "regulator", so the CIM class they are
 # recognised by is restored here.
 CIM_TYPE_OVERRIDES = {"regulator": "RatioTapChanger"}
 SECONDARY_LABELS = {"DER": "LV Asset", "Load": "LV Asset"}
